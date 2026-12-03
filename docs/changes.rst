@@ -2,6 +2,13 @@
 Changelog
 =========
 
+v0.39.0
+-------
+
+* Add ``referencing.retrieval.RevocableRetriever``, a retriever whose documents can be revoked after they have been handed out.
+  Revoking a document also revokes the names it exposes (its ``$id``, nested resources and anchors) in existing and newly-created registries, as well as resolvers created from them, all of which raise the new ``referencing.exceptions.RevokedResource``.
+  Revocation is safe to perform concurrently with retrieval, and never blocks on an in-flight fetch.
+
 v0.38.0
 -------
 

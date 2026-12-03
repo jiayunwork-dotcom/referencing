@@ -18,6 +18,8 @@ iterable
 lookups
 metaschemas
 referenceable
+revocable
+revocation
 resolvers
 runtime
 schemas

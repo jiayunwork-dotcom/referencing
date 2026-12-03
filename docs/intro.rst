@@ -268,6 +268,63 @@ The above example would be written:
 
 It is otherwise functionally equivalent to the above, other than that retrieval will not repeatedly make a web request.
 
+Revoking Retrieved Resources
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Sometimes a document which was retrieved turns out to have been published by mistake, or is otherwise no longer trustworthy.
+Applications may still be holding a `referencing.Registry` (or resolvers created from it) which used the document, so simply removing it from wherever it was retrieved is not enough -- the registry would happily retrieve it again.
+
+`referencing.retrieval.RevocableRetriever` is a retriever which supports withdrawing such documents.
+Given a callable which returns JSON text for a URI, it deserializes the document and constructs a resource from it (defaulting to draft 2020-12 when the document does not identify a dialect), exactly as retrieval normally would.
+Passing it to a `referencing.Registry` as the ``retrieve`` callable enables calling ``revoke`` on it later:
+
+.. testcode::
+
+    from referencing import Registry
+    import referencing.retrieval
+
+    documents = {
+        "https://example.com/schemas/root": '''
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.com/schemas/root",
+                "$defs": {
+                    "child": {"$id": "child", "$anchor": "child"}
+                }
+            }
+        ''',
+    }
+    source = referencing.retrieval.RevocableRetriever(documents.__getitem__)
+    registry = Registry(retrieve=source)
+
+Revoking a URI removes the document retrieved from that address, as well as every name the document exposes --- its ``$id``, any nested subresources, and any anchors --- from every registry (and resolver) which used it, including ones created before the revocation:
+
+.. testcode::
+
+    retrieved = registry.get_or_retrieve("https://example.com/schemas/root")
+    registry = retrieved.registry.crawl()
+    print(registry.contents("https://example.com/schemas/child"))
+
+    source.revoke("https://example.com/schemas/root")
+
+    for uri in ["https://example.com/schemas/root", "https://example.com/schemas/child"]:
+        try:
+            registry.contents(uri)
+        except referencing.exceptions.RevokedResource as error:
+            print(error)
+
+.. testoutput::
+
+    {'$id': 'child', '$anchor': 'child'}
+    'https://example.com/schemas/root' has been revoked.
+    'https://example.com/schemas/child' has been revoked.
+
+Lookups which would have returned the document instead raise `referencing.exceptions.RevokedResource` (a subclass of `referencing.exceptions.Unresolvable`), and a revoked address is never fetched again.
+This includes resolving to the document via an already-known alias, or selecting it as the target of a dynamic anchor.
+Resources which were registered manually, or obtained from a different retriever, are unaffected, and any values which were already retrieved remain as they were.
+
+Revocation is also safe to perform while a retrieval is still in progress: the revocation returns without waiting for the retrieval, and text handed back afterwards is discarded rather than inserted into a registry.
+
 
 Sharing Resources Across Registries
 -----------------------------------

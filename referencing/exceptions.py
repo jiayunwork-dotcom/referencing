@@ -112,6 +112,20 @@ class Unresolvable(Exception):
 
 
 @frozen
+class RevokedResource(Unresolvable):
+    """
+    A resource (or an alias, subresource, or anchor within it) was revoked.
+
+    Raised when a resource which was previously available has since been
+    revoked, even though references to it may still exist in already-created
+    registries or resolvers.
+    """
+
+    def __str__(self) -> str:
+        return f"{self.ref!r} has been revoked."
+
+
+@frozen
 class PointerToNowhere(Unresolvable):
     """
     A JSON Pointer leads to a part of a document that does not exist.

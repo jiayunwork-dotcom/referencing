@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import nullcontext
 from enum import Enum
-from typing import Any, ClassVar, Generic, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol
 from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 from attrs import evolve, field
@@ -16,6 +17,9 @@ except ImportError:  # pragma: no cover
 from referencing import exceptions
 from referencing._attrs import frozen
 from referencing.typing import URI, Anchor as AnchorType, D, Mapping, Retrieve
+
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager as ContextManager
 
 EMPTY_UNCRAWLED: HashTrieSet[URI] = HashTrieSet()
 EMPTY_PREVIOUS_RESOLVERS: List[URI] = List()
@@ -311,6 +315,71 @@ def _validate_imported_uri(uri: URI) -> URI:
     return uri
 
 
+def _revoked_state(retrieve: Retrieve[Any]) -> Any:
+    """
+    Return the revocation state shared by a retriever, if it has one.
+
+    Retrievers may expose such a state (as
+    `referencing.retrieval.RevocableRetriever` does), in which case a
+    registry using them can detect revoked resources without having to call
+    the retriever.
+    """
+    state = getattr(retrieve, "_revoked", None)
+    if (
+        state is None
+        or not hasattr(state, "names")
+        or not hasattr(state, "contains")
+    ):
+        return None
+    return state
+
+
+def _raise_if_revoked(retrieve: Retrieve[Any], uri: URI) -> None:
+    revoked = _revoked_state(retrieve)
+    if revoked is not None and uri.rstrip("#") in revoked.names:
+        raise exceptions.RevokedResource(ref=uri)
+
+
+def _raise_if_contents_revoked(
+    retrieve: Retrieve[Any],
+    resource: Resource[Any],
+    ref: URI,
+) -> None:
+    revoked = _revoked_state(retrieve)
+    if revoked is not None and revoked.contains(resource):
+        raise exceptions.RevokedResource(ref=ref)
+
+
+def _raise_if_anchor_revoked(
+    retrieve: Retrieve[Any],
+    anchor: Any,
+    ref: URI,
+) -> None:
+    """
+    Raise if the resource behind an anchor has been revoked.
+
+    This covers both plain and dynamic anchors, whose resolution may
+    select a target from an outer dynamic scope.
+    """
+    _raise_if_contents_revoked(
+        retrieve,
+        anchor.resource,
+        ref,
+    )
+
+
+def _revocation_guard(retrieve: Retrieve[Any]) -> ContextManager[None]:
+    """
+    Guard a retrieval-and-insertion against a concurrent revocation.
+
+    Retrievers which expose a lock (as
+    `referencing.retrieval.RevocableRetriever` does) can ensure that a
+    document which is handed back is not inserted into a registry after
+    it has been revoked.
+    """
+    return getattr(retrieve, "_revocation_lock", nullcontext())
+
+
 @frozen
 class Registry(Mapping[URI, Resource[D]]):
     r"""
@@ -350,9 +419,12 @@ class Registry(Mapping[URI, Resource[D]]):
         Return the (already crawled) `Resource` identified by the given URI.
         """
         try:
-            return self._resources[uri.rstrip("#")]
+            resource = self._resources[uri.rstrip("#")]
         except KeyError:
+            _raise_if_revoked(self._retrieve, uri)
             raise exceptions.NoSuchResource(ref=uri) from None
+        _raise_if_contents_revoked(self._retrieve, resource, uri)
+        return resource
 
     def __iter__(self) -> Iterator[URI]:
         """
@@ -434,25 +506,32 @@ class Registry(Mapping[URI, Resource[D]]):
         """
         resource = self._resources.get(uri)
         if resource is not None:
+            _raise_if_contents_revoked(self._retrieve, resource, uri)
             return Retrieved(registry=self, value=resource)
 
         registry = self.crawl()
         resource = registry._resources.get(uri)
         if resource is not None:
+            _raise_if_contents_revoked(registry._retrieve, resource, uri)
             return Retrieved(registry=registry, value=resource)
 
         try:
+            _raise_if_revoked(registry._retrieve, uri)
             resource = registry._retrieve(uri)
         except (
             exceptions.CannotDetermineSpecification,
             exceptions.NoSuchResource,
+            exceptions.RevokedResource,
         ):
             raise
         except Exception as error:
             raise exceptions.Unretrievable(ref=uri) from error
         else:
-            registry = registry.with_resource(uri, resource)
-            return Retrieved(registry=registry, value=resource)
+            with _revocation_guard(registry._retrieve):
+                _raise_if_revoked(registry._retrieve, uri)
+                _raise_if_contents_revoked(registry._retrieve, resource, uri)
+                registry = registry.with_resource(uri, resource)
+                return Retrieved(registry=registry, value=resource)
 
     def remove(self, uri: URI):
         """
@@ -476,11 +555,21 @@ class Registry(Mapping[URI, Resource[D]]):
         """
         value = self._anchors.get((uri, name))
         if value is not None:
+            _raise_if_anchor_revoked(
+                self._retrieve,
+                value,
+                uri + "#" + name,
+            )
             return Retrieved(value=value, registry=self)
 
         registry = self.crawl()
         value = registry._anchors.get((uri, name))
         if value is not None:
+            _raise_if_anchor_revoked(
+                registry._retrieve,
+                value,
+                uri + "#" + name,
+            )
             return Retrieved(value=value, registry=registry)
 
         resource = self[uri]
@@ -488,6 +577,11 @@ class Registry(Mapping[URI, Resource[D]]):
         if canonical_uri is not None:
             value = registry._anchors.get((canonical_uri, name))
             if value is not None:
+                _raise_if_anchor_revoked(
+                    registry._retrieve,
+                    value,
+                    uri + "#" + name,
+                )
                 return Retrieved(value=value, registry=registry)
 
         if "/" in name:
