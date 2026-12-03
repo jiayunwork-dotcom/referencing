@@ -284,6 +284,45 @@ def test_lookup_trivial_recursive_ref():
     assert resolved.contents == one.contents
 
 
+def test_lookup_dynamic_ref_uses_the_winning_scope_base_uri():
+    """
+    When a dynamic anchor resolves to an outer scope, further relative
+    references resolve against that scope's base URI, even if the schema
+    containing the anchor has no $id of its own.
+    """
+    outer = referencing.jsonschema.DRAFT202012.create_resource(
+        {"$dynamicAnchor": "fooAnchor", "marker": "outer"},
+    )
+    inner = referencing.jsonschema.DRAFT202012.create_resource(
+        {
+            "$id": "http://example.com/inner/",
+            "$dynamicAnchor": "fooAnchor",
+        },
+    )
+    sibling = referencing.jsonschema.DRAFT202012.create_resource(
+        {"marker": "sibling"},
+    )
+    resolver = (
+        Registry()
+        .with_resources(
+            [
+                ("http://example.com/outer/", outer),
+                ("http://example.com/inner/", inner),
+                ("http://example.com/outer/sibling", sibling),
+            ],
+        )
+        .resolver()
+    )
+
+    first = resolver.lookup("http://example.com/outer/")
+    second = first.resolver.lookup("../inner/")
+    resolved = second.resolver.lookup("#fooAnchor")
+    assert resolved.contents == outer.contents
+    assert resolved.resolver.lookup("sibling").contents == {
+        "marker": "sibling",
+    }
+
+
 def test_lookup_recursive_ref_to_bool():
     TRUE = referencing.jsonschema.DRAFT201909.create_resource(True)
     registry = Registry({"http://example.com": TRUE})

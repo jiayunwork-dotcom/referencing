@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from enum import Enum
 from typing import Any, ClassVar, Generic, Protocol
-from urllib.parse import unquote, urldefrag, urljoin
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 from attrs import evolve, field
 from rpds import HashTrieMap, HashTrieSet, List
@@ -19,6 +19,7 @@ from referencing.typing import URI, Anchor as AnchorType, D, Mapping, Retrieve
 
 EMPTY_UNCRAWLED: HashTrieSet[URI] = HashTrieSet()
 EMPTY_PREVIOUS_RESOLVERS: List[URI] = List()
+EMPTY_IMPORTS: HashTrieSet[URI] = HashTrieSet()
 
 
 class _Unset(Enum):
@@ -292,6 +293,22 @@ class Resource(Generic[D]):
 
 def _fail_to_retrieve(uri: URI):
     raise exceptions.NoSuchResource(ref=uri)
+
+
+def _validate_imported_uri(uri: URI) -> URI:
+    """
+    Ensure an imported URI is absolute and fragmentless, normalizing it.
+    """
+    uri, fragment = urldefrag(uri)
+    if fragment:
+        raise ValueError(  # noqa: TRY003
+            f"Imported URIs must not contain fragments: {uri}#{fragment}.",
+        )
+    if not urlparse(uri).scheme:
+        raise ValueError(  # noqa: TRY003
+            f"Imported URIs must be absolute URIs. Got: {uri!r}.",
+        )
+    return uri
 
 
 @frozen
@@ -577,11 +594,58 @@ class Registry(Mapping[URI, Resource[D]]):
             retrieve=retrieve,
         )
 
-    def resolver(self, base_uri: URI = "") -> Resolver[D]:
-        """
+    def resolver(
+        self,
+        base_uri: URI = "",
+        *,
+        shared: Registry[D] | None = None,
+        imports: Iterable[URI] = (),
+    ) -> Resolver[D]:
+        r"""
         Return a `Resolver` which resolves references against this registry.
+
+        If ``shared`` is provided, it must be another `Registry` whose
+        resources are considered *shared* (e.g. a set of reviewed
+        resources reused across otherwise-independent registries).
+        ``imports`` must then be an iterable of absolute URIs (without
+        fragments) which are *imported* from the shared registry:
+        references which resolve to one of those URIs are looked up in
+        the shared registry rather than in this one, and any further
+        references along that resolution chain are resolved against the
+        shared registry alone.
+
+        References to any other URI, as well as empty references and
+        plain fragments, resolve against this registry as usual, and
+        neither registry falls back to the other for URIs it does not
+        contain.
+
+        Raises:
+
+            `ValueError`
+
+                if ``imports`` are provided without a shared registry,
+                or if an imported URI is not absolute or contains a
+                fragment
+
         """
-        return Resolver(base_uri=base_uri, registry=self)
+        imports = tuple(imports)
+        if imports:
+            if shared is None:
+                raise ValueError(  # noqa: TRY003
+                    "Cannot declare imports without providing a shared "
+                    "registry.",
+                )
+            imports = HashTrieSet(
+                _validate_imported_uri(each) for each in imports
+            )
+        else:
+            imports = EMPTY_IMPORTS
+        return Resolver(
+            base_uri=base_uri,
+            registry=self,
+            shared=shared,
+            imports=imports,
+        )
 
     def resolver_with_root(self, resource: Resource[D]) -> Resolver[D]:
         """
@@ -649,10 +713,27 @@ class Resolver(Generic[D]):
     _base_uri: URI = field(alias="base_uri")
     _registry: Registry[D] = field(alias="registry")
     _previous: List[URI] = field(default=List(), repr=False, alias="previous")
+    _shared: Registry[D] | None = field(
+        default=None,
+        repr=False,
+        alias="shared",
+    )
+    _imports: HashTrieSet[URI] = field(
+        default=EMPTY_IMPORTS,
+        converter=HashTrieSet,
+        repr=False,
+        alias="imports",
+    )
 
     def lookup(self, ref: URI) -> Resolved[D]:
         """
         Resolve the given reference to the resource it points to.
+
+        If this resolver was created with a shared registry and imports
+        (see `Registry.resolver`), references to imported URIs -- and
+        all further references along the same resolution chain -- are
+        resolved against the shared registry, whilst empty references
+        and plain fragments always stay within the current registry.
 
         Raises:
 
@@ -678,23 +759,55 @@ class Resolver(Generic[D]):
             uri, fragment = self._base_uri, ref[1:]
         else:
             uri, fragment = urldefrag(urljoin(self._base_uri, ref))
+
+        registry = self._registry
+        evolve_kwargs: dict[str, Any] = {}
+        if (
+            self._shared is not None
+            and ref
+            and not ref.startswith("#")
+            and uri in self._imports
+        ):
+            # The reference is to an imported URI: resolve it against
+            # the shared registry, and keep the rest of this resolution
+            # chain (including its dynamic scope) within the shared
+            # registry as well.
+            registry = self._shared
+            evolve_kwargs = {
+                "imports": EMPTY_IMPORTS,
+                "previous": EMPTY_PREVIOUS_RESOLVERS,
+                "shared": None,
+            }
+
         try:
-            retrieved = self._registry.get_or_retrieve(uri)
+            retrieved = registry.get_or_retrieve(uri)
         except exceptions.NoSuchResource:
             raise exceptions.Unresolvable(ref=ref) from None
         except exceptions.Unretrievable as error:
             raise exceptions.Unresolvable(ref=ref) from error
 
         if fragment.startswith("/"):
-            resolver = self._evolve(registry=retrieved.registry, base_uri=uri)
+            resolver = self._evolve(
+                registry=retrieved.registry,
+                base_uri=uri,
+                **evolve_kwargs,
+            )
             return retrieved.value.pointer(pointer=fragment, resolver=resolver)
 
         if fragment:
             retrieved = retrieved.registry.anchor(uri, fragment)
-            resolver = self._evolve(registry=retrieved.registry, base_uri=uri)
+            resolver = self._evolve(
+                registry=retrieved.registry,
+                base_uri=uri,
+                **evolve_kwargs,
+            )
             return retrieved.value.resolve(resolver=resolver)
 
-        resolver = self._evolve(registry=retrieved.registry, base_uri=uri)
+        resolver = self._evolve(
+            registry=retrieved.registry,
+            base_uri=uri,
+            **evolve_kwargs,
+        )
         return Resolved(contents=retrieved.value.contents, resolver=resolver)
 
     def in_subresource(self, subresource: Resource[D]) -> Resolver[D]:
@@ -717,10 +830,12 @@ class Resolver(Generic[D]):
         """
         Evolve, appending to the dynamic scope.
         """
-        previous = self._previous
-        if self._base_uri and (not previous or base_uri != self._base_uri):
-            previous = previous.push_front(self._base_uri)
-        return evolve(self, base_uri=base_uri, previous=previous, **kwargs)
+        if "previous" not in kwargs:
+            previous = self._previous
+            if self._base_uri and (not previous or base_uri != self._base_uri):
+                previous = previous.push_front(self._base_uri)
+            kwargs["previous"] = previous
+        return evolve(self, base_uri=base_uri, **kwargs)
 
 
 @frozen

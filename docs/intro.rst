@@ -267,3 +267,87 @@ The above example would be written:
     print(resolver.lookup("https://json-schema.org/draft/2020-12/schema"))
 
 It is otherwise functionally equivalent to the above, other than that retrieval will not repeatedly make a web request.
+
+
+Sharing Resources Across Registries
+-----------------------------------
+
+Sometimes a number of otherwise-independent projects each maintain their own `referencing.Registry`, but all of them also rely on a common, *shared* set of resources -- e.g. a reviewed set of schemas whose entry points every project imports, whilst each project remains free to define its own private resources, even under URIs which also exist in the shared set.
+
+`referencing.Registry.resolver` supports this workflow via its ``shared`` and ``imports`` arguments.
+The former is another `referencing.Registry` containing the shared resources, and the latter is a collection of absolute URIs (without fragments) which are to be imported from it:
+
+.. testcode::
+
+    from referencing import Registry, Resource
+
+    shared = Registry().with_resource(
+        uri="https://example.com/schemas/reviewed",
+        resource=Resource.opaque(contents={"reviewed": True}),
+    )
+    private = Registry().with_resource(
+        uri="https://example.com/schemas/reviewed",
+        resource=Resource.opaque(contents={"private": True}),
+    )
+    resolver = private.resolver(
+        shared=shared,
+        imports=("https://example.com/schemas/reviewed",),
+    )
+
+References to imported URIs resolve against the shared registry, even when the private registry contains a resource under the very same URI:
+
+.. testcode::
+
+    print(resolver.lookup("https://example.com/schemas/reviewed").contents)
+
+.. testoutput::
+
+    {'reviewed': True}
+
+References to any other URI resolve against the private registry as usual:
+
+.. testcode::
+
+    private = private.with_resource(
+        uri="https://example.com/schemas/mine",
+        resource=Resource.opaque(contents={"mine": True}),
+    )
+    resolver = private.resolver(
+        shared=shared,
+        imports=("https://example.com/schemas/reviewed",),
+    )
+    print(resolver.lookup("https://example.com/schemas/mine").contents)
+
+.. testoutput::
+
+    {'mine': True}
+
+Empty references and plain fragments always stay within the registry currently being resolved against, as do all references looked up before any imported URI is encountered.
+Once a reference *does* resolve to an imported URI, the rest of that resolution chain -- including any further URIs, even ones which were never imported -- resolves against the shared registry alone:
+
+.. testcode::
+
+    resolved = resolver.lookup("https://example.com/schemas/reviewed")
+    print(resolved.resolver.lookup("https://example.com/schemas/mine"))
+
+.. testoutput::
+
+    Traceback (most recent call last):
+        ...
+    referencing.exceptions.Unresolvable: https://example.com/schemas/mine
+
+The two registries never fall back to one another: a URI which cannot be found (or retrieved) in the registry selected for it is simply unresolvable, even if the other registry happens to contain it.
+Registered resources, lazily-discovered subresources and aliases, anchors, and any ``retrieve`` callback are all consulted on the selected registry only, and resources retrieved along one resolution chain are reused within that chain alone.
+Both registries, as well as any resolver you hold onto, remain immutable throughout, so parallel resolution chains each keep their own view.
+
+Imported URIs must be absolute and must not contain fragments, and providing them without a shared registry is an error:
+
+.. testcode::
+
+    private.resolver(imports=("https://example.com/schemas/reviewed",))
+
+.. testoutput::
+
+    Traceback (most recent call last):
+        ...
+    ValueError: Cannot declare imports without providing a shared registry.

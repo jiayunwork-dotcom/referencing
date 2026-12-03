@@ -2,6 +2,13 @@
 Changelog
 =========
 
+v0.38.0
+-------
+
+* Add ``shared`` and ``imports`` arguments to ``Registry.resolver``, allowing a private registry to import selected absolute URIs from a second, shared registry.
+  References to imported URIs (and the rest of their resolution chain) resolve against the shared registry, whilst all other references resolve privately; the two registries never fall back to one another.
+* When a draft 2020-12 dynamic anchor resolves to an outer dynamic scope, further references now resolve against that scope's base URI, even when the schema containing the anchor has no ``$id`` of its own.
+
 v0.37.0
 -------
 
