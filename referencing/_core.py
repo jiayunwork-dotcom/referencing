@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from enum import Enum
-from typing import Any, ClassVar, Generic, Protocol
+from typing import Any, ClassVar, Generic, Protocol, cast
 from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 from attrs import evolve, field
@@ -311,6 +311,37 @@ def _validate_imported_uri(uri: URI) -> URI:
     return uri
 
 
+def _json_same(left: Any, right: Any) -> bool:
+    """
+    Compare two JSON values for equality of both value and JSON type.
+
+    Ordinary Python equality conflates e.g. ``True`` with ``1`` (and
+    ``1`` with ``1.0``), which would let two distinct JSON definitions be
+    silently shared under one URI.  A strict merge only shares a name when
+    the two definitions are the same JSON value *and* the same JSON type,
+    compared recursively (JSON objects are unordered).
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        left_mapping = cast("Mapping[Any, Any]", left)
+        right_mapping = cast("Mapping[Any, Any]", right)
+        if left_mapping.keys() != right_mapping.keys():
+            return False
+        return all(
+            _json_same(left_mapping[key], right_mapping[key])
+            for key in left_mapping
+        )
+    if isinstance(left, Sequence) and not isinstance(left, (str, bytes)):
+        left_sequence = cast("Sequence[Any]", left)
+        right_sequence = cast("Sequence[Any]", right)
+        return len(left_sequence) == len(right_sequence) and all(
+            _json_same(each_left, each_right)
+            for each_left, each_right in zip(left_sequence, right_sequence)
+        )
+    return left == right
+
+
 @frozen
 class Registry(Mapping[URI, Resource[D]]):
     r"""
@@ -344,13 +375,44 @@ class Registry(Mapping[URI, Resource[D]]):
     _anchors: HashTrieMap[tuple[URI, str], AnchorType[D]] = HashTrieMap()
     _uncrawled: HashTrieSet[URI] = EMPTY_UNCRAWLED
     _retrieve: Retrieve[D] = field(default=_fail_to_retrieve, alias="retrieve")
+    #: Whether additions (e.g. documents fetched along a resolution chain)
+    #: must be checked for strict conflicts with the existing namespace.
+    _strict: bool = field(default=False, alias="strict")
+    #: Fragmentless URIs whose resource definitions conflict in a strict merge.
+    _conflicts: HashTrieMap[URI, exceptions.RegistryConflict] = field(
+        default=HashTrieMap(),
+        alias="conflicts",
+    )
+    #: ``(base URI, anchor name)`` keys whose anchor definitions conflict.
+    _anchor_conflicts: HashTrieMap[
+        tuple[URI, str],
+        exceptions.RegistryConflict,
+    ] = field(default=HashTrieMap(), alias="anchor_conflicts")
+
+    def conflict_for(
+        self,
+        uri: URI,
+    ) -> exceptions.RegistryConflict | None:
+        """
+        Return the strict-merge conflict recorded for a resource URI.
+
+        Strict merges record conflicts lazily rather than failing `combine`;
+        resolution paths which do not go through `Registry.__getitem__`
+        (e.g. a JSON Pointer entering a subresource) use this to check an
+        address.
+        """
+        return self._conflicts.get(uri.rstrip("#"))
 
     def __getitem__(self, uri: URI) -> Resource[D]:
         """
         Return the (already crawled) `Resource` identified by the given URI.
         """
+        key = uri.rstrip("#")
+        conflict = self.conflict_for(key)
+        if conflict is not None:
+            raise conflict
         try:
-            return self._resources[uri.rstrip("#")]
+            return self._resources[key]
         except KeyError:
             raise exceptions.NoSuchResource(ref=uri) from None
 
@@ -432,6 +494,10 @@ class Registry(Mapping[URI, Resource[D]]):
         so the returned object is a `Retrieved` object which contains both the
         resource value as well as the registry which ultimately contained it.
         """
+        conflict = self.conflict_for(uri)
+        if conflict is not None:
+            raise conflict
+
         resource = self._resources.get(uri)
         if resource is not None:
             return Retrieved(registry=self, value=resource)
@@ -451,6 +517,18 @@ class Registry(Mapping[URI, Resource[D]]):
         except Exception as error:
             raise exceptions.Unretrievable(ref=uri) from error
         else:
+            if registry._strict:
+                conflict = Registry._strict_addition_conflict(
+                    registry,
+                    uri,
+                    resource,
+                )
+                if conflict is not None:
+                    # Discard the fetched document entirely: the registry
+                    # returned to callers (and the one held by any resolver)
+                    # is unchanged, so none of the document's new addresses
+                    # or anchors become available.
+                    raise conflict
             registry = registry.with_resource(uri, resource)
             return Retrieved(registry=registry, value=resource)
 
@@ -474,19 +552,28 @@ class Registry(Mapping[URI, Resource[D]]):
         """
         Retrieve a given anchor from a resource which must already be crawled.
         """
-        value = self._anchors.get((uri, name))
+        anchor_key = (uri, name)
+        conflict = self._anchor_conflicts.get(anchor_key)
+        if conflict is not None:
+            raise conflict
+
+        value = self._anchors.get(anchor_key)
         if value is not None:
             return Retrieved(value=value, registry=self)
 
         registry = self.crawl()
-        value = registry._anchors.get((uri, name))
+        value = registry._anchors.get(anchor_key)
         if value is not None:
             return Retrieved(value=value, registry=registry)
 
         resource = self[uri]
         canonical_uri = resource.id()
         if canonical_uri is not None:
-            value = registry._anchors.get((canonical_uri, name))
+            canonical_key = (canonical_uri, name)
+            conflict = registry._anchor_conflicts.get(canonical_key)
+            if conflict is not None:
+                raise conflict
+            value = registry._anchors.get(canonical_key)
             if value is not None:
                 return Retrieved(value=value, registry=registry)
 
@@ -564,9 +651,178 @@ class Registry(Mapping[URI, Resource[D]]):
             for uri, each in pairs
         )
 
-    def combine(self, *registries: Registry[D]) -> Registry[D]:
+    def combine(
+        self,
+        *registries: Registry[D],
+        strict: bool = False,
+    ) -> Registry[D]:
         """
         Combine together one or more other registries, producing a unified one.
+
+        By default (or when ``strict=False``) this is a last-wins merge: the
+        mappings of the later registries override those of earlier ones,
+        exactly as in previous releases.
+
+        When ``strict=True``, every resource address (both registration URIs
+        and declared ``$id`` values, with relative ``$id`` values expanded
+        against their enclosing base) and every anchor is compared across
+        all of the merged registries.  Two resources may share a fragmentless
+        URI only when their JSON contents are identical in value *and* type;
+        and two different subschemas may not declare the same ``$anchor`` or
+        ``$dynamicAnchor`` under the same base URI -- even when those
+        subschemas have no ``$id`` of their own.
+
+        Conflicts are recorded on the returned registry rather than silently
+        resolving to one side: every access to a conflicting resource or
+        anchor (including through JSON Pointers and dynamic-anchor scope
+        lookup) raises `exceptions.RegistryConflict`, whilst non-conflicting
+        targets remain fully usable.  The conclusion is independent of the
+        order in which registries are combined and of whether any input was
+        crawled first.  Combining never invokes a retrieval callback.
+
+        A strict registry also checks documents fetched on demand along a
+        resolution chain: a fetched document which introduces a resource or
+        anchor conflicting with the definitions already in the chain raises
+        `exceptions.RegistryConflict` atomically, and none of the document's
+        new addresses or anchors are added.
+        """
+        if not strict:
+            return self._combine_last_wins(registries)
+
+        merged = self._combine_last_wins(registries)
+        conflicts, anchor_conflicts = Registry._strict_conflict_maps(
+            (self, *registries),
+        )
+        return evolve(
+            merged,
+            strict=True,
+            conflicts=conflicts,
+            anchor_conflicts=anchor_conflicts,
+        )
+
+    @staticmethod
+    def _expanded_namespace(
+        registry: Registry[D],
+    ) -> tuple[
+        HashTrieMap[URI, Resource[D]],
+        HashTrieMap[tuple[URI, str], AnchorType[D]],
+    ]:
+        """
+        Return a registry's fully expanded resource and anchor maps.
+
+        This is exactly the namespace `Registry.crawl` produces
+        (registration addresses together with declared ``$id`` values,
+        relative ones resolved against their enclosing base, and anchors
+        keyed under the base URI of the resource which declares them).
+        Crawling never invokes a retrieval callback.
+        """
+        crawled = registry.crawl()
+        return crawled._resources, crawled._anchors
+
+    @staticmethod
+    def _strict_conflict_maps(
+        registries: Iterable[Registry[D]],
+    ) -> tuple[
+        HashTrieMap[URI, exceptions.RegistryConflict],
+        HashTrieMap[tuple[URI, str], exceptions.RegistryConflict],
+    ]:
+        """
+        Analyze the expanded namespaces of the given registries.
+
+        Returns the conflicts found at resource URIs and at
+        ``(URI, name)`` anchor keys.  The result depends only on the union
+        of all claims, so it is independent of merge order and of whether
+        any input was crawled beforehand.  Equal definitions (same JSON
+        value and type) are shared rather than reported.
+        """
+        resource_claims: dict[URI, list[Resource[D]]] = {}
+        anchor_claims: dict[tuple[URI, str], list[AnchorType[D]]] = {}
+        for registry in registries:
+            resources, anchors = Registry._expanded_namespace(registry)
+            for uri, resource in resources.items():
+                resource_claims.setdefault(uri, []).append(resource)
+            for key, anchor in anchors.items():
+                anchor_claims.setdefault(key, []).append(anchor)
+
+        conflicts: HashTrieMap[URI, exceptions.RegistryConflict] = (
+            HashTrieMap()
+        )
+        for uri, claims in resource_claims.items():
+            definition = claims[0].contents
+            if any(
+                not _json_same(definition, each.contents)
+                for each in claims[1:]
+            ):
+                conflicts = conflicts.insert(
+                    uri,
+                    exceptions.RegistryConflict(ref=uri),
+                )
+
+        anchor_conflicts: HashTrieMap[
+            tuple[URI, str],
+            exceptions.RegistryConflict,
+        ] = HashTrieMap()
+        for key, claims in anchor_claims.items():
+            uri, name = key
+            definition = claims[0].resource.contents
+            if any(
+                not _json_same(definition, each.resource.contents)
+                for each in claims[1:]
+            ):
+                anchor_conflicts = anchor_conflicts.insert(
+                    key,
+                    exceptions.RegistryConflict(ref=f"{uri}#{name}"),
+                )
+
+        return conflicts, anchor_conflicts
+
+    @staticmethod
+    def _strict_addition_conflict(
+        existing: Registry[D],
+        uri: URI,
+        resource: Resource[D],
+    ) -> exceptions.RegistryConflict | None:
+        """
+        Check a newly retrieved document against an already-expanded registry.
+
+        The document is expanded on its own (its top-level address ``uri``
+        together with every subresource addressed by an ``$id`` and every
+        anchor it exposes).  A conflict with any definition already in the
+        chain is returned; the caller is responsible for discarding the
+        document so that none of its new names become available.
+        """
+        added_resources, added_anchors = Registry._expanded_namespace(
+            Registry[D]().with_resource(uri, resource),
+        )
+        for added_uri, added_resource in added_resources.items():
+            current = existing._resources.get(added_uri)
+            if current is not None and not _json_same(
+                current.contents,
+                added_resource.contents,
+            ):
+                return exceptions.RegistryConflict(ref=added_uri)
+
+        for key, added_anchor in added_anchors.items():
+            current_anchor = existing._anchors.get(key)
+            if current_anchor is None:
+                continue
+            anchor_uri, name = key
+            if not _json_same(
+                current_anchor.resource.contents,
+                added_anchor.resource.contents,
+            ):
+                return exceptions.RegistryConflict(
+                    ref=f"{anchor_uri}#{name}",
+                )
+
+        return None
+
+    def _combine_last_wins(
+        self,
+        registries: tuple[Registry[D], ...],
+    ) -> Registry[D]:
+        """
+        The historical, order-dependent last-wins combination behavior.
         """
         if registries == (self,):
             return self
@@ -817,7 +1073,11 @@ class Resolver(Generic[D]):
         id = subresource.id()
         if id is None:
             return self
-        return evolve(self, base_uri=urljoin(self._base_uri, id))
+        base_uri = urljoin(self._base_uri, id)
+        conflict = self._registry.conflict_for(base_uri)
+        if conflict is not None:
+            raise conflict
+        return evolve(self, base_uri=base_uri)
 
     def dynamic_scope(self) -> Iterable[tuple[URI, Registry[D]]]:
         """

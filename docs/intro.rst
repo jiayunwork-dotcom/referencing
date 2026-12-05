@@ -351,3 +351,94 @@ Imported URIs must be absolute and must not contain fragments, and providing the
     Traceback (most recent call last):
         ...
     ValueError: Cannot declare imports without providing a shared registry.
+
+
+Strictly Combining Registries
+-----------------------------
+
+When each team maintains its own Draft 2020-12 schemas in a separate `Registry` and the registries are only merged at release time, the default `Registry.combine` is a last-wins merge: a URI defined in several registries ends up with whichever definition was merged last, and resource bodies and anchors are merged independently.  It is therefore possible for the body at a URI to come from one schema while the anchors discovered under that URI come from another.
+
+Pass ``strict=True`` to `Registry.combine` to merge with whole-namespace conflict checking:
+
+.. testcode::
+
+    from referencing import Registry, exceptions
+    from referencing.jsonschema import DRAFT202012
+
+    DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+    def schema(**keywords):
+        return DRAFT202012.create_resource({"$schema": DIALECT, **keywords})
+
+    order = "https://example.com/schemas/order"
+    platform = Registry().with_resource(
+        order,
+        schema(**{"$id": order, "type": "object"}),
+    )
+    catalog = Registry().with_resource(
+        order,
+        schema(**{"$id": order, "type": "object"}),
+    )
+
+    merged = platform.combine(catalog, strict=True)
+    print(merged.contents(order)["type"])
+
+.. testoutput::
+
+    object
+
+Omitting ``strict``, or passing ``strict=False``, keeps the historical last-wins behavior exactly.
+
+Both the address a resource was registered under and the resource's own ``$id`` count as resource addresses, and a subschema's relative ``$id`` is expanded against the base URI of the resource containing it.  Two resources which occupy the same fragmentless URI may be shared only when their JSON values *and* JSON types are identical (so e.g. ``True`` and ``1`` are different definitions).  Otherwise the merged registry records a `referencing.exceptions.RegistryConflict` for that address:
+
+.. testcode::
+
+    invoice = "https://example.com/schemas/invoice"
+    sales = Registry().with_resource(
+        invoice,
+        schema(**{"$id": invoice, "type": "object"}),
+    )
+    billing = Registry().with_resource(
+        invoice,
+        schema(**{"$id": invoice, "type": "string"}),
+    )
+    merged = sales.combine(billing, strict=True)
+
+    try:
+        merged.contents(invoice)
+    except exceptions.RegistryConflict as error:
+        print(error)
+
+.. testoutput::
+
+    Strict registry merge conflict at 'https://example.com/schemas/invoice': two incompatible resources or anchors claim the same address.
+
+Conflicts are reported lazily: `Registry.combine` still returns a registry, but every way of reaching a conflicting name raises the same exception -- `Registry.contents`, `Registry.get_or_retrieve`, `Registry.anchor`, and `Resolver.lookup`, including a JSON Pointer that walks into a conflicting subresource and a conflicting ``$dynamicAnchor`` found while searching the dynamic scope.  Non-conflicting targets remain fully usable, combining never calls a retrieval callback, and the conclusion is independent of the order in which registries are combined and of whether any input was crawled beforehand.
+
+Anchors are checked as well: two content-different subschemas which declare the same ``$anchor`` or ``$dynamicAnchor`` under one base URI conflict even when those subschemas have no ``$id`` of their own; identical anchor declarations are shared.
+
+Strict checking also applies to documents fetched on demand along a resolution chain.  If a retrieved document exposes a resource or anchor which conflicts with a definition already in the chain, the call raises `referencing.exceptions.RegistryConflict` and the entire document -- every new address and anchor it brings -- is discarded atomically.  The registry and resolver already held by the caller, as well as the original combined inputs, keep their previous definitions; a successful retrieval only extends the registry (and resolver) returned by that call, so parallel resolution chains keep their own views:
+
+.. testcode::
+
+    root = "https://example.com/schemas/root"
+    base = Registry().with_resource(
+        root,
+        schema(**{"$id": root, "version": 1}),
+    )
+    strict = base.combine(
+        Registry(retrieve=lambda uri: schema(**{"$id": root, "version": 2})),
+        strict=True,
+    )
+
+    try:
+        strict.get_or_retrieve("https://example.com/schemas/fetched")
+    except exceptions.RegistryConflict as error:
+        print(error.ref)
+
+    print(strict.contents(root)["version"])
+
+.. testoutput::
+
+    https://example.com/schemas/root
+    1

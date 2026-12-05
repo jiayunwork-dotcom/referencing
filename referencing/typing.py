@@ -54,6 +54,13 @@ class Anchor(Protocol[D]):
         """
         ...
 
+    @property
+    def resource(self) -> Resource[D]:
+        """
+        Return the resource (subschema) which declares this anchor.
+        """
+        ...
+
     def resolve(self, resolver: Resolver[D]) -> Resolved[D]:
         """
         Return the resource for this anchor.

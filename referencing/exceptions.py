@@ -58,6 +58,46 @@ class NoInternalID(Exception):
 
 
 @frozen
+class RegistryConflict(Exception):
+    """
+    A strict merge found two incompatible definitions for the same name.
+
+    Two `Resource` objects occupying the same fragmentless URI may only be
+    combined when their JSON contents are identical in both value and type.
+    Likewise, two different subschemas declaring the same
+    ``$anchor`` or ``$dynamicAnchor`` under the same base URI conflict,
+    even when the subschemas themselves have no ``$id``.
+
+    A conflicting name is never served by a strict registry: accessing its
+    URI (via `Registry.contents`, `Registry.get_or_retrieve` or
+    `Registry.__getitem__`), its anchor (via `Registry.anchor` or
+    `Resolver.lookup` of a name fragment), a JSON Pointer into a conflicting
+    subresource, or a conflicting anchor reached through the dynamic scope
+    all raise this exception.
+
+    The conflict is reported at the address of the colliding definition:
+    a fragmentless URI for a resource conflict, or a ``URI#name`` reference
+    for an anchor conflict.
+    """
+
+    ref: URI
+
+    def __str__(self) -> str:
+        return (
+            f"Strict registry merge conflict at {self.ref!r}: two "
+            "incompatible resources or anchors claim the same address."
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if self.__class__ is not other.__class__:
+            return NotImplemented
+        return attrs.astuple(self) == attrs.astuple(other)
+
+    def __hash__(self) -> int:
+        return hash(attrs.astuple(self))
+
+
+@frozen
 class Unretrievable(KeyError):
     """
     The given URI is not present in a registry, and retrieving it failed.

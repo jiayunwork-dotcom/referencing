@@ -2,6 +2,25 @@
 Changelog
 =========
 
+v0.39.0
+-------
+
+* Add ``strict=True`` to `Registry.combine` for conflict-aware merging.
+  Strict merges compare every resource address (registration URIs together
+  with declared ``$id``\ s, relative ones expanded against their enclosing
+  base) and every ``$anchor``/``$dynamicAnchor`` across the combined
+  registries: identical JSON values and types at the same fragmentless URI
+  are shared, while incompatible definitions -- including same-named anchors
+  on content-different subschemas without their own ``$id`` -- raise the new
+  `referencing.exceptions.RegistryConflict` when the conflicting target is
+  accessed (via `Registry.contents`, `Registry.get_or_retrieve`,
+  `Registry.anchor`, `Resolver.lookup`, JSON Pointer traversal, or dynamic
+  scope lookup).  The result is independent of merge order and of prior
+  ``crawl()`` calls, never invokes retrieval callbacks during combining,
+  and strictly validates documents retrieved along resolution chains
+  atomically.  Omitting ``strict`` or passing ``False`` preserves the
+  historical last-wins behavior.
+
 v0.38.0
 -------
 
